@@ -1,12 +1,17 @@
 name: viper-deploy
+dependencies:
+  - deb: python3-dotenv
+    pypi: python-dotenv
 config:
   plugins:
+    - carthage.podman
     - https://github.com/hadron/carthage-aws
   aws:
     access_key_id: ${AWS_ACCESS_KEY_ID}
     secret_access_key: ${AWS_SECRET_ACCESS_KEY}
-    region: us-east-1
-    vpc_name: northeastern
+    region: us-west-2
+    vpc_id: vpc-0e5e82e38e8da1156
+    vpc_dns_hostnames_enabled: true
   authorized_keys: ./authorized_keys
-  container_prefix: 'patch-'
+  container_prefix: ''
   production_ssh_agent: true
