@@ -13,10 +13,33 @@ from carthage_aws import *
 
 
 POSTGRES_IMAGE = 'docker.io/library/postgres:17-alpine'
+INNGEST_IMAGE = 'docker.io/inngest/inngest:v1.17.2'
 VIPER_IMAGE = 'ghcr.io/patch-upgrade/viper:latest'
 ROOT = Path(__file__).resolve().parents[1]
 POSTGRES_VOLUME = 'viper-postgres-data'
 POSTGRES_ENV = ('POSTGRES_DB', 'POSTGRES_USER', 'POSTGRES_PASSWORD')
+INNGEST_ENV = ('INNGEST_EVENT_KEY', 'INNGEST_SIGNING_KEY')
+VIPER_ENV = (
+    'BETTER_AUTH_SECRET', 'CREDENTIAL_ENCRYPTION_KEY', 'BETTER_AUTH_URL',
+    'NEXT_PUBLIC_APP_URL', 'VIPER_DEPLOYMENT', 'VIPER_FEATURES',
+)
+VIPER_OPTIONAL_ENV = (
+    'SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASS', 'SMTP_FROM',
+    'RESEND_API_KEY', 'RESEND_WEBHOOK_SECRET', 'RESEND_FROM_EMAIL', 'HOSPITAL_IDENTIFIER',
+    'DOMAIN_WHITELIST', 'GOOGLE_OAUTH_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_SECRET',
+    'GITHUB_OAUTH_CLIENT_ID', 'GITHUB_OAUTH_CLIENT_SECRET',
+    'MICROSOFT_OAUTH_CLIENT_ID', 'MICROSOFT_OAUTH_CLIENT_SECRET', 'MICROSOFT_OAUTH_TENANT_ID',
+    'OPENAI_API_KEY', 'NETWORK_FLOW_URL', 'NETWORK_FLOW_TOKEN',
+)
+
+
+def prepare_environment():
+    missing = [key for key in POSTGRES_ENV + INNGEST_ENV + VIPER_ENV if not os.getenv(key)]
+    if missing:
+        raise ValueError(f'Set {", ".join(missing)} in {ROOT / ".env"} or your shell')
+
+    db, user, password = (quote(os.environ[key], safe='') for key in POSTGRES_ENV)
+    os.environ['DATABASE_URL'] = f'postgresql://{user}:{password}@postgres:5432/{db}'
 
 
 class ViperDatabase(SetupTaskMixin):
@@ -45,12 +68,9 @@ class ViperDatabase(SetupTaskMixin):
         return str(result).strip()
 
     async def run(self, *command, **kwargs):
-        db, user, password = (quote(os.environ[key], safe='') for key in POSTGRES_ENV)
-        url = f'postgresql://{user}:{password}@postgres:5432/{db}'
         await self.podman(
             'run', '--rm', '--network=viper-network', '--env=DATABASE_URL',
-            self.image, *command, _env={**os.environ, 'DATABASE_URL': url},
-            _log=False, **kwargs)
+            self.image, *command, _log=False, **kwargs)
 
     @setup_task('Seed Viper data')
     async def seed(self):
@@ -62,14 +82,31 @@ class ViperDatabase(SetupTaskMixin):
         return await self.sql("SELECT 1 FROM viper_deploy.seeds WHERE name = 'initial'") == '1'
 
 
-class PostgresContainer(podman.PodmanContainer):
+class ServiceContainer(podman.PodmanContainer):
+    # Carthage deploys machines concurrently. Share the same deployment with
+    # dependents, including any failure, so migrations only run once.
+    _deployment = None
+
     async def deploy(self):
-        missing = [key for key in POSTGRES_ENV if not os.environ.get(key)]
-        if missing:
-            raise ValueError(f'Set {", ".join(missing)} in {ROOT / ".env"} or your shell')
+        if self._deployment is None:
+            self._deployment = asyncio.create_task(self.deploy_service())
+        return await self._deployment
+
+    async def deploy_service(self):
         await super().deploy()
+
+    async def deploy_dependency(self, name):
+        model = await self.ainjector.get_instance_async(InjectionKey(name, _ready=False))
+        return await model.machine.deploy()
+
+
+class PostgresContainer(ServiceContainer):
+    async def deploy_service(self):
+        prepare_environment()
+        await super().deploy_service()
         await self.wait_for_postgres()
-        await self.ainjector(ViperDatabase, postgres=self)
+        database = await self.ainjector(ViperDatabase, postgres=self)
+        return database.image
 
     async def wait_for_postgres(self):
         try:
@@ -88,9 +125,35 @@ class PostgresContainer(podman.PodmanContainer):
             raise TimeoutError(f'{self.full_name} was not healthy within 90 seconds') from None
 
 
+class ViperContainer(ServiceContainer):
+    async def deploy_service(self):
+        self.oci_container_image = await self.deploy_dependency('postgres')
+        await super().deploy_service()
+        await self.wait_for_http('http://127.0.0.1:3000/login')
+        return self
+
+    async def wait_for_http(self, url):
+        # Probe from the app network without publishing another port or requiring curl.
+        probe = """fetch(process.argv[1], {signal: AbortSignal.timeout(2000)})
+            .then(r => console.log(r.status)).catch(() => console.log('unreachable'))"""
+        async with asyncio.timeout(60):
+            while True:
+                result = await self.container_exec('node', '-e', probe, url)
+                if str(result).strip() == '200':
+                    return
+                await asyncio.sleep(2)
+
+
+class InngestContainer(ServiceContainer):
+    async def deploy_service(self):
+        viper = await self.deploy_dependency('viper')
+        await super().deploy_service()
+        await viper.wait_for_http('http://inngest:8288/health')
+
+
 @inject(ainjector=AsyncInjector)
 async def build_layout(ainjector):
-    load_dotenv(ROOT / '.env', interpolate=False) # Intended for locally-driven deployments; may be removed later once this moves towards CI
+    load_dotenv(ROOT / '.env', interpolate=False)
 
     class layout(CarthageLayout):
         layout_name = 'viper'
@@ -155,6 +218,40 @@ async def build_layout(ainjector):
                 '--health-timeout=5s',
                 '--health-retries=5',
             )
+
+            class net_config(NetworkConfigModel):
+                add('eth0', mac=None, net=InjectionKey('viper_network'))
+
+        class viper(MachineModel):
+            name = 'viper'
+            add_provider(machine_implementation_key, dependency_quote(ViperContainer))
+            add_provider(oci.oci_container_image, VIPER_IMAGE)
+            add_provider(oci.OciMount(source=InjectionKey('viper_data'), destination='/srv/stamps'))
+            add_provider(oci.OciExposedPort(3000, host_ip='127.0.0.1', host_port=3000))
+            for key in VIPER_ENV + INNGEST_ENV + ('DATABASE_URL',):
+                add_provider(oci.OciEnviron(key))
+            for key in VIPER_OPTIONAL_ENV:
+                if os.getenv(key):
+                    add_provider(oci.OciEnviron(key))
+            add_provider(oci.OciEnviron('INNGEST_BASE_URL=http://inngest:8288'))
+            add_provider(oci.OciEnviron('INNGEST_SERVE_HOST=http://viper:3000'))
+            podman_options = ('--network-alias=viper',)
+            # Bypass the image's development migration and seed command.
+            oci_command = ('npm', 'start')
+
+            class net_config(NetworkConfigModel):
+                add('eth0', mac=None, net=InjectionKey('viper_network'))
+
+        class inngest(MachineModel):
+            name = 'inngest'
+            add_provider(machine_implementation_key, dependency_quote(InngestContainer))
+            add_provider(oci.oci_container_image, INNGEST_IMAGE)
+            add_provider(oci.OciMount(source=InjectionKey('inngest_data'), destination='/data'))
+            for key in INNGEST_ENV:
+                add_provider(oci.OciEnviron(key))
+            podman_options = ('--network-alias=inngest',)
+            oci_command = ('inngest', 'start', '--sqlite-dir=/data',
+                           '--sdk-url=http://viper:3000/api/inngest', '--poll-interval=60')
 
             class net_config(NetworkConfigModel):
                 add('eth0', mac=None, net=InjectionKey('viper_network'))
